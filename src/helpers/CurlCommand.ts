@@ -1,4 +1,5 @@
-import { buildUrlWithQueryParams } from "./queryParams.ts";
+import type { RequestAuth, GeneratedHeaderControl } from "../types.ts";
+import { parseQueryString, splitUrlQuery, synchronizeEditableUrl } from "./queryParams.ts";
 
 type CurlKeyValue = {
     key: string;
@@ -17,6 +18,8 @@ type CurlMultipartField =
           kind: "file";
           name: string;
           file_path: string;
+          file_name?: string;
+          mime_type?: string;
           enabled?: boolean;
       };
 
@@ -33,12 +36,14 @@ export type RequestLike = {
     headers?: CurlKeyValue[];
     query?: CurlKeyValue[];
     body?: CurlBodyLike;
+    auth?: RequestAuth;
+    generated_headers?: GeneratedHeaderControl[];
 };
 
 type BodyBuildResult = {
     hasExplicitBody: boolean;
     data: string | null;
-    formDataEntries: string[];
+    formDataEntries: { option: string; value: string }[];
     implicitContentType: string | null;
     isMultipart: boolean;
 };
@@ -126,16 +131,7 @@ function stripJsonComments(input: string): string {
     return out;
 }
 
-function buildUrlWithQuery(url: string, query: CurlKeyValue[]): string {
-    const trimmedUrl = url.trim();
-    if (!trimmedUrl) {
-        throw new Error("Request URL is empty.");
-    }
-
-    return buildUrlWithQueryParams(trimmedUrl, query);
-}
-
-function buildBody(body: CurlBodyLike | undefined): BodyBuildResult {
+function buildBody(body: CurlBodyLike | undefined, resolve: (text: string) => string): BodyBuildResult {
     if (!body || body.type === "none") {
         return {
             hasExplicitBody: false,
@@ -153,9 +149,9 @@ function buildBody(body: CurlBodyLike | undefined): BodyBuildResult {
                 : null;
         return {
             hasExplicitBody: true,
-            data: body.text,
+            data: resolve(body.text),
             formDataEntries: [],
-            implicitContentType: contentType,
+            implicitContentType: contentType && resolve(contentType),
             isMultipart: false,
         };
     }
@@ -164,7 +160,7 @@ function buildBody(body: CurlBodyLike | undefined): BodyBuildResult {
         if (typeof body.text === "string" && body.text.trim().length > 0) {
             return {
                 hasExplicitBody: true,
-                data: stripJsonComments(body.text),
+                data: stripJsonComments(resolve(body.text)),
                 formDataEntries: [],
                 implicitContentType: "application/json",
                 isMultipart: false,
@@ -175,7 +171,7 @@ function buildBody(body: CurlBodyLike | undefined): BodyBuildResult {
             const serialized = JSON.stringify(body.value);
             return {
                 hasExplicitBody: true,
-                data: serialized ?? "null",
+                data: resolve(serialized ?? "null"),
                 formDataEntries: [],
                 implicitContentType: "application/json",
                 isMultipart: false,
@@ -194,7 +190,7 @@ function buildBody(body: CurlBodyLike | undefined): BodyBuildResult {
         });
         return {
             hasExplicitBody: true,
-            data: activeFields.map((entry) => `${entry.key}=${entry.value}`).join("&"),
+            data: new URLSearchParams(activeFields.map(entry => [resolve(entry.key), resolve(entry.value)])).toString(),
             formDataEntries: [],
             implicitContentType: "application/x-www-form-urlencoded",
             isMultipart: false,
@@ -206,16 +202,23 @@ function buildBody(body: CurlBodyLike | undefined): BodyBuildResult {
             if (!isEnabled(field)) return false;
             return field.name.trim().length > 0;
         });
-        const formDataEntries = activeFields
-            .map((field) => {
-                if (field.kind === "text") {
-                    return `${field.name}=${field.value}`;
-                }
-                const filePath = field.file_path.trim();
-                if (!filePath) return null;
-                return `${field.name}=@${filePath}`;
-            })
-            .filter((entry): entry is string => !!entry);
+        const formDataEntries = activeFields.map(field => {
+            const name = resolve(field.name);
+            if (name.includes("=")) throw new Error("Cannot export multipart names containing '='.");
+            if (field.kind === "text") {
+                const value = resolve(field.value);
+                const literal = /^[@<"]|;|^\s|\s$/.test(value);
+                return { option: literal ? "--form-string" : "-F", value: `${name}=${value}` };
+            }
+            const path = resolve(field.file_path);
+            if (!path || path === "-" || /[,;"]|^\s|\s$/.test(path))
+                throw new Error("Unsupported multipart file path for cURL.");
+            const filename = resolve(field.file_name ?? "").trim();
+            const mime = resolve(field.mime_type ?? "").trim();
+            if (/[,;"\r\n]/.test(filename + mime)) throw new Error("Unsupported multipart metadata for cURL.");
+            const suffix = (filename ? ";filename=" + filename : "") + (mime ? ";type=" + mime : "");
+            return { option: "-F", value: `${name}=@${path}${suffix}` };
+        });
         return {
             hasExplicitBody: true,
             data: null,
@@ -228,57 +231,64 @@ function buildBody(body: CurlBodyLike | undefined): BodyBuildResult {
     return unsupportedBodyType(body);
 }
 
-export function buildCurlCommand(request: RequestLike): string {
+export function buildCurlCommand(request: RequestLike, variables?: ReadonlyMap<string, string>): string {
+    function resolve(text: string): string {
+        if (!variables) return text;
+        return text.replace(/{{([^{}]+)}}/g, (_, name: string) => {
+            const value = variables?.get(name.trim());
+            if (value === undefined) throw new Error(`Unresolved cURL variable: ${name}`);
+            return value;
+        });
+    }
+
     const method = request.method.trim().toUpperCase();
-    if (!method) {
-        throw new Error("Request method is empty.");
+    if (!/^[A-Z][A-Z0-9_-]*$/.test(method)) throw new Error("Invalid HTTP method.");
+    const url = request.url.trim();
+    if (!url) throw new Error("Request URL is empty.");
+    const { beforeQuery, query, hash } = splitUrlQuery(url);
+    const rows = request.query?.length ? request.query : parseQueryString(query);
+    const params = rows.filter(isEnabled).map(row => ({ key: resolve(row.key), value: resolve(row.value) }));
+    const headers = (request.headers ?? []).filter(isEnabled).map(row => ({
+        key: resolve(row.key).trim(), value: resolve(row.value),
+    })).filter(row => row.key);
+    const auth = request.auth;
+    if (auth?.type === "bearer" || auth?.type === "api_key") {
+        const key = auth.type === "bearer" ? "Authorization" : resolve(auth.key).trim();
+        const value = auth.type === "bearer" ? "Bearer " + resolve(auth.token) : resolve(auth.value);
+        if (key && auth.type === "api_key" && auth.in === "query") params.push({ key, value });
+        else if (key) {
+            const existing = headers.find(row => row.key.toLowerCase() === key.toLowerCase());
+            if (existing) existing.value = value;
+            else headers.push({ key, value });
+        }
     }
 
-    const fullUrl = buildUrlWithQuery(request.url, request.query ?? []);
-    const body = buildBody(request.body);
-
-    let headers = (request.headers ?? []).filter((entry) => {
-        if (!isEnabled(entry)) return false;
-        if (entry.key.trim().length === 0) return false;
-        return entry.value.trim().length > 0;
-    });
-
-    if (body.isMultipart) {
-        headers = headers.filter((entry) => {
-            return entry.key.trim().toLowerCase() !== "content-type";
-        });
+    const base = resolve(beforeQuery) + (query ? "?" + query : "") + resolve(hash);
+    const fullUrl = !query && !params.length ? base : synchronizeEditableUrl(base, params);
+    const body = buildBody(request.body, resolve);
+    const parts = [`curl -g ${method === "HEAD" && !body.hasExplicitBody ? "-I" : "-X " + method} --url ${shellSingleQuote(fullUrl)}`];
+    if (auth?.type === "basic") {
+        parts.push("-u " + shellSingleQuote(resolve(auth.username) + ":" + resolve(auth.password)));
     }
 
-    const hasContentTypeHeader = headers.some(
-        (entry) => entry.key.trim().toLowerCase() === "content-type"
-    );
-
-    if (body.implicitContentType && !hasContentTypeHeader) {
-        headers.push({
-            key: "Content-Type",
-            value: body.implicitContentType,
-        });
+    for (const { key, value } of headers) {
+        if (body.isMultipart && /^(content-type|content-length)$/i.test(key)) continue;
+        if (/^@|[:\r\n]/.test(key) || /[\r\n]/.test(value)) throw new Error("Invalid HTTP header.");
+        parts.push("-H " + shellSingleQuote(value ? key + ": " + value : key + ";"));
     }
-
-    const parts: string[] = [`curl -X ${method} ${shellSingleQuote(fullUrl)}`];
-
-    for (const header of headers) {
-        parts.push(
-            `-H ${shellSingleQuote(`${header.key.trim()}: ${header.value}`)}`
-        );
-    }
-
     if (body.isMultipart) {
         for (const entry of body.formDataEntries) {
-            parts.push(`-F ${shellSingleQuote(entry)}`);
+            parts.push(entry.option + " " + shellSingleQuote(entry.value));
         }
-    } else if (body.data !== null && (method !== "GET" || body.hasExplicitBody)) {
-        parts.push(`--data-raw ${shellSingleQuote(body.data)}`);
+    } else if (body.data !== null) {
+        if (!headers.some(entry => entry.key.toLowerCase() === "content-type")) {
+            const disabled = request.generated_headers?.some(h => h.key === "content-type" && !h.enabled);
+            const type = disabled && request.body?.type !== "form" ? null : body.implicitContentType;
+            if (type && /[\r\n]/.test(type)) throw new Error("Invalid Content-Type.");
+            parts.push("-H " + shellSingleQuote(type ? "Content-Type: " + type : "Content-Type:"));
+        }
+        parts.push("--data-raw " + shellSingleQuote(body.data));
     }
-
-    if (parts.length === 1) {
-        return parts[0];
-    }
-
-    return `${parts[0]} \\\n  ${parts.slice(1).join(" \\\n  ")}`;
+    if (parts.some(part => part.includes("\0"))) throw new Error("Shell arguments cannot contain NUL.");
+    return parts.join(" \\\n  ");
 }

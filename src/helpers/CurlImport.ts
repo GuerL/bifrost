@@ -1,3 +1,7 @@
+type ParsedField =
+    | { kind: "text"; name: string; value: string }
+    | { kind: "file"; name: string; file_path: string; file_name?: string; mime_type?: string };
+
 export type ParsedCurlRequest = {
     name: string;
     method: string;
@@ -10,61 +14,33 @@ export type ParsedCurlRequest = {
           }
         | {
               type: "multipart";
-              fields: (
-                  | { kind: "text"; name: string; value: string }
-                  | { kind: "file"; name: string; file_path: string }
-              )[];
+              fields: ParsedField[];
           };
+    suppressContentType?: boolean;
     warnings: string[];
 };
 
 type TokenizeMode = "unquoted" | "single" | "double";
 
-const NO_VALUE_FLAGS = new Set([
-    "-s",
-    "--silent",
-    "-S",
-    "--show-error",
-    "-k",
-    "--insecure",
-    "-L",
-    "--location",
-    "-v",
-    "--verbose",
-    "--compressed",
-    "--http1.1",
-    "--http2",
+const aliases: Record<string, string> = {
+    i: "include", G: "get", I: "head", k: "insecure", L: "location",
+    s: "silent", S: "show-error", v: "verbose", g: "globoff",
+    X: "request", H: "header", d: "data", F: "form", u: "user",
+    o: "output", b: "cookie", x: "proxy", A: "user-agent", e: "referer",
+    m: "max-time", E: "cert", T: "upload-file", K: "config",
+};
+const takesValue = new Set([
+    "url", "request", "header", "data", "data-raw", "data-binary", "data-ascii",
+    "data-urlencode", "form", "form-string", "user", "output", "cookie", "proxy",
+    "cert", "key", "cacert", "resolve", "connect-timeout", "max-time", "user-agent",
+    "referer", "upload-file", "config", "json", "url-query", "oauth2-bearer",
 ]);
-
-const FLAGS_WITH_VALUE = new Set([
-    "-o",
-    "--output",
-    "--url",
-    "--cookie",
-    "-b",
-    "--proxy",
-    "-x",
-    "--cert",
-    "--key",
-    "--cacert",
-    "--resolve",
-    "--connect-timeout",
-    "--max-time",
-    "--user-agent",
-    "-A",
-    "--referer",
-    "-e",
-]);
-
-function pushToken(tokens: string[], token: string) {
-    if (token.length > 0) {
-        tokens.push(token);
-    }
-}
+const presentation = new Set(["include", "show-headers", "silent", "show-error", "verbose", "globoff", "output"]);
 
 function tokenizeShellLike(input: string): string[] {
     const tokens: string[] = [];
     let current = "";
+    let started = false;
     let mode: TokenizeMode = "unquoted";
     let cursor = 0;
 
@@ -73,21 +49,33 @@ function tokenizeShellLike(input: string): string[] {
         const next = input[cursor + 1] ?? "";
         const nextNext = input[cursor + 2] ?? "";
 
+        if (ch === "$" && mode !== "single") {
+            const variable = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(input.slice(cursor));
+            if (variable) {
+                current += `{{${variable[1] ?? variable[2]}}}`;
+                cursor += variable[0].length;
+                continue;
+            }
+        }
+
         if (mode === "unquoted") {
             if (/\s/.test(ch)) {
-                pushToken(tokens, current);
+                if (started || current) tokens.push(current);
+                started = false;
                 current = "";
                 cursor += 1;
                 continue;
             }
 
             if (ch === "'") {
+                started = true;
                 mode = "single";
                 cursor += 1;
                 continue;
             }
 
             if (ch === "\"") {
+                started = true;
                 mode = "double";
                 cursor += 1;
                 continue;
@@ -160,19 +148,8 @@ function tokenizeShellLike(input: string): string[] {
         throw new Error("Invalid cURL command: unterminated quote.");
     }
 
-    pushToken(tokens, current);
+    if (started || current) tokens.push(current);
     return tokens;
-}
-
-function takeNextOptionValue(tokens: string[], index: number, optionName: string): { value: string; nextIndex: number } {
-    const nextIndex = index + 1;
-    if (nextIndex >= tokens.length) {
-        throw new Error(`Invalid cURL command: missing value for ${optionName}.`);
-    }
-    return {
-        value: tokens[nextIndex],
-        nextIndex,
-    };
 }
 
 function pushWarning(warnings: string[], warning: string) {
@@ -220,35 +197,15 @@ function encodeBase64(value: string): string {
     return output;
 }
 
-function appendQuerySegments(url: string, querySegments: string[]): string {
-    if (querySegments.length === 0) return url;
-
-    const separator = !url.includes("?")
-        ? "?"
-        : url.endsWith("?") || url.endsWith("&")
-            ? ""
-            : "&";
-    return `${url}${separator}${querySegments.join("&")}`;
-}
-
-function extractSimpleQuerySegments(dataSegments: string[]): string[] | null {
-    const querySegments: string[] = [];
-
-    for (const segment of dataSegments) {
-        const entries = segment.split("&").filter((entry) => entry.length > 0);
-        for (const entry of entries) {
-            if (/[\r\n]/.test(entry)) {
-                return null;
-            }
-            querySegments.push(entry);
-        }
-    }
-
-    return querySegments;
-}
-
-function normalizeMethod(method: string): string {
-    return method.trim().toUpperCase();
+// curl expects an already escaped name and a literal value, even for "%xx".
+function encodeData(value: string): string {
+    const equal = value.indexOf("=");
+    const prefix = equal > 0 ? value.slice(0, equal + 1) : "";
+    return prefix + value.slice(equal + 1).split(/({{[^{}]+}})/).map((part, index) =>
+        index % 2 ? part : encodeURIComponent(part)
+            .replace(/[!'()*]/g, ch => "%" + ch.charCodeAt(0).toString(16).toUpperCase())
+            .replace(/%20/g, "+")
+    ).join("");
 }
 
 function deriveRequestName(url: string): string {
@@ -272,37 +229,7 @@ function deriveRequestName(url: string): string {
     }
 }
 
-type ParsedState = {
-    url: string | null;
-    method: string | null;
-    getMode: boolean;
-    headers: { name: string; value: string; enabled: boolean }[];
-    dataSegments: string[];
-    formFields: (
-        | { kind: "text"; name: string; value: string }
-        | { kind: "file"; name: string; file_path: string }
-    )[];
-    warnings: string[];
-};
-
-function applyDataOption(
-    optionName: "--data" | "-d" | "--data-raw" | "--data-binary",
-    value: string,
-    state: ParsedState
-) {
-    const isFileReference = value.startsWith("@");
-    if ((optionName === "--data" || optionName === "-d" || optionName === "--data-binary") && isFileReference) {
-        pushWarning(state.warnings, "File-based payloads are not supported and were ignored.");
-        return;
-    }
-
-    state.dataSegments.push(value);
-}
-
-function parseFormField(value: string):
-    | { kind: "text"; name: string; value: string }
-    | { kind: "file"; name: string; file_path: string }
-    | null {
+function parseFormField(value: string, literal: boolean): ParsedField | null {
     const separatorIndex = value.indexOf("=");
     if (separatorIndex <= 0) {
         return null;
@@ -312,14 +239,16 @@ function parseFormField(value: string):
     if (!name) return null;
 
     const fieldValue = value.slice(separatorIndex + 1);
-    if (fieldValue.startsWith("@")) {
-        const filePath = fieldValue.slice(1).split(";")[0]?.trim() ?? "";
-        if (!filePath) return null;
-        return {
-            kind: "file",
-            name,
-            file_path: filePath,
-        };
+    if (!literal && fieldValue.startsWith("@")) {
+        const [path, ...attributes] = fieldValue.slice(1).split(";");
+        if (!path.trim() || /[,"]/.test(path) || path === "-") return null;
+        const field: ParsedField = { kind: "file", name, file_path: path.trim() };
+        for (const attribute of attributes) {
+            if (attribute.startsWith("filename=")) field.file_name = attribute.slice(9);
+            else if (attribute.startsWith("type=")) field.mime_type = attribute.slice(5);
+            else return null;
+        }
+        return field;
     }
 
     return {
@@ -345,227 +274,119 @@ export function parseCurlCommand(input: string): ParsedCurlRequest {
         throw new Error("Invalid cURL command: URL is missing.");
     }
 
-    const state: ParsedState = {
-        url: null,
-        method: null,
-        getMode: false,
-        headers: [],
-        dataSegments: [],
-        formFields: [],
-        warnings: [],
+    const state = {
+        url: "", method: "", getMode: false, head: false,
+        headers: [] as ParsedCurlRequest["headers"],
+        dataSegments: [] as string[],
+        formFields: [] as ParsedField[],
+        warnings: [] as string[],
     };
+    const warn = (message: string) => pushWarning(state.warnings, message);
+    let suppressContentType = false;
+    let credentials: string | undefined;
+    let options = true;
 
-    let optionsEnabled = true;
+    function apply(name: string, attached?: string) {
+        const value = attached ?? (takesValue.has(name) ? tokens[index++] : "");
+        if (value === undefined) throw new Error(`Missing value for --${name}.`);
+        if (attached !== undefined && !takesValue.has(name)) throw new Error(`Unexpected value for --${name}.`);
+        if (presentation.has(name)) return;
+        switch (name) {
+            case "url":
+                if (state.url) warn("Multiple URLs detected. Using the first URL.");
+                else state.url = value;
+                break;
+            case "request":
+                if (!value.trim()) throw new Error("Empty request method.");
+                state.method = value.trim().toUpperCase();
+                break;
+            case "head": state.head = true; break;
+            case "get": state.getMode = true; break;
+            case "user": credentials = value; break;
+            case "header": {
+                if (!value.includes(":") && !value.endsWith(";")) {
+                    warn("Unsupported header syntax or header file.");
+                    break;
+                }
+                const header = parseHeaderValue(value.replace(/^([^:]+);$/, "$1:"));
+                if (!header.value && value.includes(":")) {
+                    if (header.name.toLowerCase() === "content-type") suppressContentType = true;
+                    else warn(`Cannot reproduce suppression of header ${header.name}.`);
+                    break;
+                }
+                state.headers.push({ ...header, enabled: true });
+                break;
+            }
+            case "form":
+            case "form-string": {
+                const field = parseFormField(value, name === "form-string");
+                if (!field) warn("Ignored invalid or unsupported multipart field.");
+                else {
+                    if (name === "form" && field.kind === "text" && (/^[<"]/.test(field.value) || value.includes(";")))
+                        warn("Complex multipart file or metadata syntax may not import faithfully.");
+                    state.formFields.push(field);
+                }
+                break;
+            }
+            case "data":
+            case "data-ascii":
+            case "data-binary":
+            case "data-raw":
+            case "data-urlencode": {
+                const encoded = name === "data-urlencode";
+                const file = encoded ? !value.includes("=") && value.includes("@") : value.startsWith("@");
+                if (file && name !== "data-raw") warn("File-based payloads are not supported and were ignored.");
+                else state.dataSegments.push(encoded ? encodeData(value) : value);
+                break;
+            }
+            default:
+                // Unknown arity makes it unsafe to treat the next token as a URL.
+                if (!takesValue.has(name) && !["insecure", "location", "compressed", "http1.1", "http2"].includes(name)) {
+                    throw new Error(`Unsupported cURL option: --${name}.`);
+                }
+                warn(`Ignored unsupported option: --${name}.`);
+        }
+    }
 
     while (index < tokens.length) {
-        const token = tokens[index];
-
-        if (optionsEnabled && token === "--") {
-            optionsEnabled = false;
-            index += 1;
-            continue;
-        }
-
-        if (optionsEnabled && (token === "-X" || token === "--request" || token.startsWith("--request=") || token.startsWith("-X"))) {
-            let value = "";
-            if (token === "-X" || token === "--request") {
-                const next = takeNextOptionValue(tokens, index, token);
-                value = next.value;
-                index = next.nextIndex;
-            } else if (token.startsWith("--request=")) {
-                value = token.slice("--request=".length);
-            } else {
-                value = token.slice(2);
-            }
-
-            if (!value.trim()) {
-                throw new Error("Invalid cURL command: request method is empty.");
-            }
-            state.method = normalizeMethod(value);
-            index += 1;
-            continue;
-        }
-
-        if (optionsEnabled && (token === "-I" || token === "--head")) {
-            state.method = "HEAD";
-            index += 1;
-            continue;
-        }
-
-        if (optionsEnabled && (token === "-G" || token === "--get")) {
-            state.getMode = true;
-            index += 1;
-            continue;
-        }
-
-        if (optionsEnabled && (token === "-H" || token === "--header" || token.startsWith("--header=") || token.startsWith("-H"))) {
-            let headerValue = "";
-            if (token === "-H" || token === "--header") {
-                const next = takeNextOptionValue(tokens, index, token);
-                headerValue = next.value;
-                index = next.nextIndex;
-            } else if (token.startsWith("--header=")) {
-                headerValue = token.slice("--header=".length);
-            } else {
-                headerValue = token.slice(2);
-            }
-
-            const parsedHeader = parseHeaderValue(headerValue);
-            if (parsedHeader.name.length > 0) {
-                state.headers.push({
-                    name: parsedHeader.name,
-                    value: parsedHeader.value,
-                    enabled: true,
-                });
-            }
-            index += 1;
-            continue;
-        }
-
-        if (
-            optionsEnabled &&
-            (
-                token === "-d" ||
-                token === "--data" ||
-                token === "--data-raw" ||
-                token === "--data-binary" ||
-                token.startsWith("-d") ||
-                token.startsWith("--data=") ||
-                token.startsWith("--data-raw=") ||
-                token.startsWith("--data-binary=")
-            )
-        ) {
-            let optionName: "--data" | "-d" | "--data-raw" | "--data-binary" = "--data";
-            let dataValue = "";
-
-            if (token === "-d" || token === "--data" || token === "--data-raw" || token === "--data-binary") {
-                optionName = token as "--data" | "-d" | "--data-raw" | "--data-binary";
-                const next = takeNextOptionValue(tokens, index, token);
-                dataValue = next.value;
-                index = next.nextIndex;
-            } else if (token.startsWith("--data=")) {
-                optionName = "--data";
-                dataValue = token.slice("--data=".length);
-            } else if (token.startsWith("--data-raw=")) {
-                optionName = "--data-raw";
-                dataValue = token.slice("--data-raw=".length);
-            } else if (token.startsWith("--data-binary=")) {
-                optionName = "--data-binary";
-                dataValue = token.slice("--data-binary=".length);
-            } else {
-                optionName = "-d";
-                dataValue = token.slice(2);
-            }
-
-            applyDataOption(optionName, dataValue, state);
-            index += 1;
-            continue;
-        }
-
-        if (optionsEnabled && (token === "-u" || token === "--user" || token.startsWith("--user=") || token.startsWith("-u"))) {
-            let userValue = "";
-            if (token === "-u" || token === "--user") {
-                const next = takeNextOptionValue(tokens, index, token);
-                userValue = next.value;
-                index = next.nextIndex;
-            } else if (token.startsWith("--user=")) {
-                userValue = token.slice("--user=".length);
-            } else {
-                userValue = token.slice(2);
-            }
-
-            if (userValue.length > 0 && userValue !== ":") {
-                const [username, ...passwordParts] = userValue.split(":");
-                const password = passwordParts.join(":");
-                const encoded = encodeBase64(`${username}:${password}`);
-                state.headers.push({
-                    name: "Authorization",
-                    value: `Basic ${encoded}`,
-                    enabled: true,
-                });
-            } else {
-                pushWarning(state.warnings, "Interactive credentials are not supported and were ignored.");
-            }
-            index += 1;
-            continue;
-        }
-
-        if (optionsEnabled && (token === "-F" || token === "--form" || token.startsWith("--form=") || token.startsWith("-F"))) {
-            let formValue = "";
-            if (token === "-F" || token === "--form") {
-                const next = takeNextOptionValue(tokens, index, token);
-                formValue = next.value;
-                index = next.nextIndex;
-            } else if (token.startsWith("--form=")) {
-                formValue = token.slice("--form=".length);
-            } else {
-                formValue = token.slice(2);
-            }
-
-            const parsedField = parseFormField(formValue);
-            if (parsedField) {
-                state.formFields.push(parsedField);
-            } else {
-                pushWarning(state.warnings, `Ignored unsupported form field: ${formValue}`);
-            }
-            index += 1;
-            continue;
-        }
-
-        if (optionsEnabled && (token === "--url" || token.startsWith("--url="))) {
-            if (token === "--url") {
-                const next = takeNextOptionValue(tokens, index, token);
-                state.url = next.value;
-                index = next.nextIndex;
-            } else {
-                state.url = token.slice("--url=".length);
-            }
-            index += 1;
-            continue;
-        }
-
-        if (optionsEnabled && NO_VALUE_FLAGS.has(token)) {
-            index += 1;
-            continue;
-        }
-
-        if (optionsEnabled && FLAGS_WITH_VALUE.has(token)) {
-            if (index + 1 < tokens.length) {
-                index += 2;
-            } else {
-                index += 1;
-            }
-            pushWarning(state.warnings, `Ignored unsupported option: ${token}.`);
-            continue;
-        }
-
-        if (optionsEnabled && token.startsWith("-") && token !== "-") {
-            pushWarning(state.warnings, `Ignored unsupported option: ${token}.`);
-            index += 1;
-            continue;
-        }
-
-        if (!state.url) {
-            state.url = token;
+        const token = tokens[index++];
+        if (!options || !token.startsWith("-") || token === "-") apply("url", token);
+        else if (token === "--") options = false;
+        else if (token.startsWith("--")) {
+            const equal = token.indexOf("=");
+            if (equal < 0) apply(token.slice(2));
+            else apply(token.slice(2, equal), token.slice(equal + 1));
         } else {
-            pushWarning(state.warnings, `Multiple URLs detected. Using '${state.url}'.`);
+            for (let offset = 1; offset < token.length; offset++) {
+                const name = aliases[token[offset]];
+                if (!name) throw new Error(`Unsupported cURL option: -${token[offset]}`);
+                if (takesValue.has(name)) {
+                    apply(name, token.slice(offset + 1) || undefined);
+                    break;
+                }
+                apply(name);
+            }
         }
-        index += 1;
     }
 
-    if (!state.url || state.url.trim().length === 0) {
-        throw new Error("Invalid cURL command: URL is missing.");
+    if (credentials !== undefined && !state.headers.some(h => h.name.toLowerCase() === "authorization")) {
+        if (!credentials.includes(":") || credentials.includes("{{")) warn("Interactive or templated Basic credentials require manual configuration.");
+        else state.headers.push({ name: "Authorization", value: "Basic " + encodeBase64(credentials), enabled: true });
     }
-
     let url = state.url.trim();
-    let body: ParsedCurlRequest["body"] | undefined;
+    if (!url) throw new Error("Invalid cURL command: URL is missing.");
+    let body: ParsedCurlRequest["body"];
+    if (state.head && !state.getMode && state.dataSegments.length) {
+        throw new Error("Cannot combine --head with data without --get.");
+    }
 
     if (state.getMode) {
-        const querySegments = extractSimpleQuerySegments(state.dataSegments);
-        if (querySegments) {
-            url = appendQuerySegments(url, querySegments);
-        } else if (state.dataSegments.length > 0) {
-            pushWarning(state.warnings, "Could not convert complex --get payload into query parameters.");
+        const query = state.dataSegments.join("&");
+        if (query) {
+            const fragment = url.indexOf("#");
+            const base = fragment < 0 ? url : url.slice(0, fragment);
+            const separator = !base.includes("?") ? "?" : /[?&]$/.test(base) ? "" : "&";
+            url = base + separator + query + url.slice(base.length);
         }
         if (state.formFields.length > 0) {
             pushWarning(state.warnings, "Ignored multipart form fields because --get mode was enabled.");
@@ -588,16 +409,7 @@ export function parseCurlCommand(input: string): ParsedCurlRequest {
         };
     }
 
-    let method = state.method;
-    if (!method) {
-        if (state.getMode) {
-            method = "GET";
-        } else if (body) {
-            method = "POST";
-        } else {
-            method = "GET";
-        }
-    }
+    const method = state.method || (state.head ? "HEAD" : body ? "POST" : "GET");
 
     return {
         name: deriveRequestName(url),
@@ -605,6 +417,7 @@ export function parseCurlCommand(input: string): ParsedCurlRequest {
         url,
         headers: state.headers,
         body,
+        suppressContentType,
         warnings: state.warnings,
     };
 }
