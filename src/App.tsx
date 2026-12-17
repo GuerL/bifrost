@@ -60,6 +60,8 @@ import {
     buildUrlWithQueryParams,
     reconcileUrlQueryWithParams,
     synchronizeEditableUrl,
+    parseQueryString,
+    splitUrlQuery,
 } from "./helpers/queryParams.ts";
 import {
     getRunnerSelectedRequestsForCollection,
@@ -4671,11 +4673,11 @@ export default function App() {
         if (!source) return;
 
         try {
-            const curl = buildCurlCommand(source);
+            const curl = buildCurlCommand(source, runtimeVariableValues);
             await copyTextToClipboard(curl);
-            notifySuccess("Copied as cURL");
-        } catch {
-            notifyError("Failed to copy");
+            notifySuccess("Copied as cURL with resolved values");
+        } catch (error) {
+            notifyError(errorMessage(error));
         }
     }
 
@@ -4716,7 +4718,7 @@ export default function App() {
             value: entry.value,
             enabled: entry.enabled !== false,
         }));
-        const contentType = findHeaderValue(parsed.headers, "content-type") ?? "text/plain";
+        const contentType = findHeaderValue(parsed.headers, "content-type") ?? (parsed.suppressContentType ? "" : "application/x-www-form-urlencoded");
         const body: Request["body"] =
             parsed.body?.type === "raw"
                 ? {
@@ -4732,7 +4734,7 @@ export default function App() {
                                 const multipartFileField = createMultipartFileField(field.file_path);
                                 return {
                                     ...multipartFileField,
-                                    name: field.name,
+                                    ...field,
                                 };
                             }
                             const multipartTextField = createMultipartTextField();
@@ -4752,7 +4754,7 @@ export default function App() {
             url: parsed.url,
             headers,
             generated_headers: defaultGeneratedHeaderControls(),
-            query: [],
+            query: parseQueryString(splitUrlQuery(parsed.url).query),
             body,
             auth: { type: "none" },
             tls: {
@@ -4812,10 +4814,8 @@ export default function App() {
             setCurlImportCommand("");
             notifySuccess("Imported cURL request");
 
-            if (parsed.warnings.length === 1) {
-                notifyInfo(parsed.warnings[0]);
-            } else if (parsed.warnings.length > 1) {
-                notifyInfo(`Imported with ${parsed.warnings.length} warnings`);
+            if (parsed.warnings.length) {
+                notifyInfo(parsed.warnings.join(" "));
             }
         } catch (error) {
             setCurlImportError(errorMessage(error));
